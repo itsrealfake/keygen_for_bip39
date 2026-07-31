@@ -9,6 +9,7 @@ hardware wallet uses for its own dice feature:
 seed value = SHA256(your dice rolls as a plain string of digits 1–6)
 words      = BIP39 encoding of that hash
 seed       = PBKDF2-HMAC-SHA512(words, "mnemonic" + your passphrase, 2048 rounds)
+fingerprint = HASH160(secp256k1 master pubkey)[0:4]  (the wallet's XFP ID)
 ```
 
 Because the algorithm is identical, **your Coldcard becomes an independent
@@ -167,6 +168,11 @@ the words. A typo silently yields a valid but *different* wallet, which is
 what the double-entry here and the fingerprint check in step 6E guard
 against.
 
+Finally the script prints the wallet's **fingerprint (XFP)** — the 8-hex
+ID that Coldcard and Sparrow display for the wallet defined by these
+words+passphrase. That single short value is enough to prove three
+independent implementations agree (step 6E).
+
 For a 12-word seed instead (Coldcard supports both): `./keygen.sh --12 dice_results.txt`
 
 ## Step 6 — validate the result (do at least two of these)
@@ -215,7 +221,10 @@ the same offline device**, create a wallet from the words with the
 passphrase option enabled; the master fingerprint Sparrow shows MUST equal
 the Coldcard's XFP. That confirms the passphrase math end-to-end with two
 independent implementations (this toolkit's derivation is itself pinned
-against the official BIP-39 vectors).
+against the official BIP-39 vectors). The toolkit prints the same XFP
+itself, so the keygen output, the Coldcard, and Sparrow must all three
+agree — any mismatch means a *different wallet* (wrong passphrase string,
+or the temporary-seed trap below), never "close enough".
 
 > **Coldcard temporary-seed trap (firmware ≥ 5.2.0):** if your words are
 > loaded as a *temporary* seed — which is the right way to test without
@@ -286,9 +295,10 @@ rolls file first — one wrong digit changes everything.
   passphrase path). Run `precheck.sh` first; it verifies the real
   behaviour rather than assuming.
 - **Verify the toolkit itself** — run the test suite: `./tests/run_tests.sh`
-  (39 checks: Coinkite's published dice vectors, the official BIP39
+  (42 checks: Coinkite's published dice vectors, the official BIP39
   mnemonic and seed-derivation vectors, input handling, passphrase
-  handling, sample detection, recorder behaviour, end-to-end).
+  handling, fingerprint derivation, sample detection, recorder behaviour,
+  end-to-end).
 
 ## How the math works (60 seconds)
 
@@ -311,7 +321,12 @@ fallback restricted to ASCII passphrases. The backend self-tests against an
 official BIP-39 vector on every run, and the test suite additionally pins a
 value cross-computed with OpenSSL's own PBKDF2. A Coldcard applies the same
 passphrase to the same words on-device — which is why its XFP fingerprint
-is the end-to-end cross-check anchor.
+is the end-to-end cross-check anchor. The fingerprint itself is BIP-32:
+`master privkey = HMAC-SHA512(key="Bitcoin seed", data=seed)[0:32]`, then
+`XFP = HASH160(secp256k1_pubkey(master privkey))[0:4]`. keygen.sh computes
+it with openssl (DER-wrapped scalar for the EC step; RIPEMD160 from the
+default or legacy provider) and self-tests the whole chain at startup
+against the published `73c5da0a` fixture.
 
 ## Sources & credits
 

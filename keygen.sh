@@ -77,8 +77,20 @@ my $U = hmac_sha512($S . pack("N", 1), $P); my $T = $U;
 for (2..2048) { $U = hmac_sha512($U, $P); $T ^= $U; }
 print unpack("H*", $T);'
 
+# BIP-32 master fingerprint (XFP) known answers.
+# "abandon"*11 + "about" with an EMPTY passphrase -> published master XFP
+# 73c5da0a (a fixture used by bitcoinjs/electrum test suites; verified here
+# by independent re-derivation). Full-chain self-test on the perl path.
+readonly KAT_VEC12_MNEMONIC="abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+readonly KAT_XFP="73c5da0a"
+# secp256k1 generator point: privkey = 1 -> this compressed pubkey (universal).
+readonly KAT_EC_G="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+# ripemd160("") — the published empty-message digest.
+readonly KAT_RIPEMD_EMPTY="9c1185a5c5e9fc54612808977ee8f548b2258d31"
+
 SHA256_TOOL=""
 PBKDF2_BACKEND=""
+RIPEMD160_TOOL=""
 declare -a WL=()
 
 script_dir() {
@@ -230,6 +242,77 @@ bip39_seed() {
   esac
 }
 
+# $1 = 32-byte private key (hex) -> compressed secp256k1 public key (hex).
+# Feeds openssl the scalar DER-wrapped: SEQ(int=1, OCTET STRING=key, [0]=curve OID).
+secp256k1_pubkey_hex() {
+  hex_to_bytes "302e0201010420${1}a00706052b8104000a" \
+    | openssl ec -inform DER -pubout -outform DER -conv_form compressed 2>/dev/null \
+    | tail -c 33 | od -An -v -tx1 | tr -d ' \n'
+}
+
+# stdin (bytes) -> ripemd160 hex.
+ripemd160_hex() {
+  # Intentional word-splitting: the variable may carry provider arguments.
+  $RIPEMD160_TOOL | grep -oE '[0-9a-f]{40}' | head -n 1
+}
+
+# The XFP stage needs openssl twice: for the EC point math and for RIPEMD160
+# (OpenSSL >= 3 keeps RIPEMD in the legacy provider). Probe both, with known
+# answers, before any key material exists.
+detect_xfp() {
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "ERROR: fingerprint (XFP) computation needs openssl." >&2
+    exit 1
+  fi
+  local g r
+  g=$(secp256k1_pubkey_hex "0000000000000000000000000000000000000000000000000000000000000001")
+  if [[ $g != "$KAT_EC_G" ]]; then
+    echo "FATAL: openssl failed the secp256k1 self-test (generator point)." >&2
+    echo "       expected $KAT_EC_G, got ${g:-nothing}" >&2
+    exit 1
+  fi
+  r=$(printf '' | openssl dgst -ripemd160 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -n 1)
+  if [[ $r == "$KAT_RIPEMD_EMPTY" ]]; then
+    RIPEMD160_TOOL="openssl dgst -ripemd160"
+  else
+    r=$(printf '' | openssl dgst -provider legacy -provider default -ripemd160 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -n 1)
+    if [[ $r == "$KAT_RIPEMD_EMPTY" ]]; then
+      RIPEMD160_TOOL="openssl dgst -provider legacy -provider default -ripemd160"
+    else
+      echo "FATAL: no working RIPEMD160 (tried openssl default and legacy provider)." >&2
+      exit 1
+    fi
+  fi
+}
+
+# $1 = 64-byte seed (hex) -> 8-char BIP-32 master fingerprint (XFP).
+# master privkey = HMAC-SHA512(key="Bitcoin seed", data=seed)[0:32]
+# XFP = first 4 bytes of HASH160(compressed master public key).
+xfp_of_seed() {
+  local seedhex=$1 I priv pub hash160
+  I=$(hex_to_bytes "$seedhex" | openssl dgst -sha512 -hmac "Bitcoin seed" | grep -oE '[0-9a-f]{128}')
+  priv=${I:0:64}
+  pub=$(secp256k1_pubkey_hex "$priv")
+  hash160=$(hex_to_bytes "$(hex_to_bytes "$pub" | sha256_hex)" | ripemd160_hex)
+  printf '%s' "${hash160:0:8}"
+}
+
+# Full-chain XFP KAT on the perl path (instant there). The EC and RIPEMD
+# known answers already ran inside detect_xfp for every setup; the
+# openssl-PBKDF2 fallback skips this one to dodge a second 2048-round
+# startup derivation — the test suite pins the full chain instead.
+selftest_xfp() {
+  if [[ $PBKDF2_BACKEND == "perl" ]]; then
+    local got
+    got=$(xfp_of_seed "$(bip39_seed "$KAT_VEC12_MNEMONIC" '')")
+    if [[ $got != "$KAT_XFP" ]]; then
+      echo "FATAL: fingerprint pipeline failed self-test (BIP-32 fixture)." >&2
+      echo "       expected $KAT_XFP, got $got" >&2
+      exit 1
+    fi
+  fi
+}
+
 # Reads a BIP-39 passphrase from stdin (hidden on a terminal): required,
 # non-empty, typed twice and matching; up to 3 attempts. Nothing but the
 # passphrase goes to stdout; all prompts/warnings go to stderr.
@@ -322,6 +405,8 @@ Then REQUIRES a BIP-39 passphrase (hidden, double-entry) and prints the
 derived 512-bit wallet seed: PBKDF2-HMAC-SHA512(words, "mnemonic" +
 passphrase, 2048 rounds). The passphrase changes the seed, never the
 words. Back up the words and the passphrase separately.
+Finally prints the BIP-32 master fingerprint (XFP) of the resulting
+wallet, for direct comparison with Coldcard and Sparrow displays.
 EOF
 }
 
@@ -353,6 +438,8 @@ main() {
   selftest_sha256
   detect_pbkdf2
   selftest_pbkdf2
+  detect_xfp
+  selftest_xfp
   load_wordlist
 
   # Normalize: strip all whitespace; anything left must be digits 1-6.
@@ -430,16 +517,20 @@ EOF
   # BIP-39 passphrase stage (required). The words above do NOT depend on
   # it; the derived seed does. Same rolls + same passphrase anywhere must
   # give the same seed and wallet.
-  local passphrase seed
+  local passphrase seed xfp
   passphrase=$(prompt_passphrase)
   if [[ $PBKDF2_BACKEND == "openssl" ]]; then
     echo "Deriving seed via the openssl fallback (~2048 rounds; please wait)..." >&2
   fi
   seed=$(bip39_seed "$mnemonic" "$passphrase")
   unset passphrase
+  xfp=$(xfp_of_seed "$seed")
 
   printf 'BIP39 seed (with your passphrase; PBKDF2-HMAC-SHA512, 2048 rounds):\n%s\n' "$seed"
   unset seed
+  printf 'Wallet fingerprint (master XFP): %s\n' "$(printf '%s' "$xfp" | tr 'a-f' 'A-F')"
+  printf '  (this 8-hex ID must match what Coldcard and Sparrow show for THESE words+passphrase)\n'
+  unset xfp
 
   cat <<EOF
 ----------------------------------------------------------------
@@ -456,12 +547,12 @@ Next steps:
      match exactly.
   2. Coldcard owners: enter the same rolls on the device (New Seed Words ->
      Advanced -> $nwords Word Dice Roll); hash and words MUST match. Then
-     apply the same passphrase (Passphrase menu -> Edit Phrase -> Apply)
-     and note the wallet fingerprint (XFP) the device shows.
+     apply the same passphrase (Passphrase menu -> Edit Phrase -> Apply):
+     the XFP shown MUST equal the fingerprint printed above.
      Gotcha: if the words are loaded as a TEMPORARY seed, press 2 at the
      Apply prompt -- plain Apply targets the master seed, a DIFFERENT wallet.
   3. Sparrow on this offline device can cross-check: import the words with
-     the passphrase; its master fingerprint MUST equal the Coldcard's XFP.
+     the passphrase; its master fingerprint MUST equal the printed XFP.
   4. Full walkthrough and migration guide: README.md (steps 5-7).
 EOF
 }

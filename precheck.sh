@@ -35,7 +35,7 @@ fi
 echo
 
 echo "2. Standard tools"
-for t in tr sed awk grep wc fold cut head uname; do
+for t in tr sed awk grep wc fold cut head tail od uname; do
   if command -v "$t" >/dev/null 2>&1; then
     pass "$t"
   else
@@ -112,6 +112,37 @@ elif command -v openssl >/dev/null 2>&1; then
 else
   bad "no PBKDF2 backend: keygen.sh needs perl (core modules) or openssl"
   hint "macOS: perl and openssl are preinstalled — Debian/Ubuntu: sudo apt install perl"
+fi
+echo
+
+echo "7. Wallet fingerprint (XFP) support"
+if command -v openssl >/dev/null 2>&1; then
+  # secp256k1 generator point: DER-wrapped privkey=1 must give this pubkey.
+  derhex="302e02010104200000000000000000000000000000000000000000000000000000000000000001a00706052b8104000a"
+  if command -v xxd >/dev/null 2>&1; then
+    g=$(printf '%s' "$derhex" | xxd -r -p \
+        | openssl ec -inform DER -pubout -outform DER -conv_form compressed 2>/dev/null \
+        | tail -c 33 | od -An -v -tx1 | tr -d ' \n')
+  else
+    g=$(printf '%b' "$(printf '%s' "$derhex" | sed 's/../\\x&/g')" \
+        | openssl ec -inform DER -pubout -outform DER -conv_form compressed 2>/dev/null \
+        | tail -c 33 | od -An -v -tx1 | tr -d ' \n')
+  fi
+  if [[ $g == "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" ]]; then
+    pass "openssl secp256k1 EC math (generator-point test)"
+  else
+    bad "openssl cannot derive secp256k1 public keys (needed for the fingerprint)"
+  fi
+  r=$(printf '' | openssl dgst -ripemd160 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -n 1)
+  r2=$(printf '' | openssl dgst -provider legacy -provider default -ripemd160 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -n 1)
+  if [[ $r == "9c1185a5c5e9fc54612808977ee8f548b2258d31" || $r2 == "9c1185a5c5e9fc54612808977ee8f548b2258d31" ]]; then
+    pass "openssl RIPEMD160 (HASH160 fingerprint step)"
+  else
+    bad "openssl lacks a working RIPEMD160 (needed for the fingerprint)"
+    hint "OpenSSL 3.x: RIPEMD160 lives in the legacy provider (keygen.sh tries both)"
+  fi
+else
+  bad "openssl not found — needed for fingerprint (XFP) computation"
 fi
 echo
 

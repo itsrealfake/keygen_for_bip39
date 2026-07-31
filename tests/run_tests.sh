@@ -204,6 +204,18 @@ check_rc "T38 empty passphrase is rejected with rc=2" "2" "$rc"
 ./keygen.sh "$TMP/rolls6.txt" </dev/null >/dev/null 2>&1; rc=$?
 check_rc "T39 EOF instead of passphrase aborts with rc=2" "2" "$rc"
 
+echo "--- fingerprint (XFP) ---"
+
+detect_xfp
+check "T40 BIP-32 fixture: abandon x11 about + empty pass -> published XFP" "$KAT_XFP" \
+      "$(xfp_of_seed "$(bip39_seed "$KAT_VEC12_MNEMONIC" '')")"
+check "T41 secp256k1 generator point (privkey = 1)" "$KAT_EC_G" \
+      "$(secp256k1_pubkey_hex 0000000000000000000000000000000000000000000000000000000000000001)"
+# Cross-pinned constant: derived during development with an independent
+# raw-openssl pipeline (validated against the published 73c5da0a fixture).
+check "T42 e2e fingerprint: rolls 123456 + TREZOR" "B7C26925" \
+      "$(printf '%s' "$out" | grep 'master XFP' | grep -oE '[0-9A-F]{8}' | head -n 1)"
+
 echo
 echo "================================"
 echo "PASS: $PASS   FAIL: $FAIL"
