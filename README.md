@@ -217,6 +217,16 @@ the Coldcard's XFP. That confirms the passphrase math end-to-end with two
 independent implementations (this toolkit's derivation is itself pinned
 against the official BIP-39 vectors).
 
+> **Coldcard temporary-seed trap (firmware ≥ 5.2.0):** if your words are
+> loaded as a *temporary* seed — which is the right way to test without
+> touching the device's real wallet — the prompt after *Edit Phrase*
+> defaults to applying the passphrase to the **master seed** in the secure
+> element, *not* to your temporary words. Press **`2`** at that prompt to
+> target the temporary seed. Hitting `✔` produces the
+> masterSeed+passphrase wallet: a *third*, unrelated fingerprint that
+> matches neither the words-only wallet nor words+passphrase. (Coldcard
+> documents this at coldcard.com/docs/temporary-seeds/)
+
 If any two methods disagree: stop, do not migrate, and find the typo in your
 rolls file first — one wrong digit changes everything.
 
@@ -266,6 +276,11 @@ rolls file first — one wrong digit changes everything.
 - **Forgot the passphrase?** Then the funds are unreachable — by design;
   there is no recovery and nothing to reset. That is why the passphrase
   lives on its own paper, stored separately from the words.
+- **Coldcard shows an XFP that matches neither the words-only wallet nor
+  words+passphrase?** You applied the passphrase to the master seed instead
+  of the temporary seed. With a temporary seed active, the *Apply* prompt
+  needs `2` to target the temporary seed (`✔` silently applies it to the
+  secure-element master). See the blockquote in step 6E.
 - **macOS notes** — the scripts use only tools that ship with macOS
   (`shasum` or `openssl` provide the hashing; perl provides the fast
   passphrase path). Run `precheck.sh` first; it verifies the real

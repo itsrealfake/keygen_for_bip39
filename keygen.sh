@@ -458,6 +458,8 @@ Next steps:
      Advanced -> $nwords Word Dice Roll); hash and words MUST match. Then
      apply the same passphrase (Passphrase menu -> Edit Phrase -> Apply)
      and note the wallet fingerprint (XFP) the device shows.
+     Gotcha: if the words are loaded as a TEMPORARY seed, press 2 at the
+     Apply prompt -- plain Apply targets the master seed, a DIFFERENT wallet.
   3. Sparrow on this offline device can cross-check: import the words with
      the passphrase; its master fingerprint MUST equal the Coldcard's XFP.
   4. Full walkthrough and migration guide: README.md (steps 5-7).
