@@ -88,6 +88,10 @@ finish() {
 
 Saved $n rolls to: $FILE
 
+Note: keygen.sh will REQUIRE a BIP-39 passphrase — typed twice, hidden,
+never stored. Decide on a strong one before you run it (4+ random words
+or 16+ characters), and back it up separately from the seed words.
+
 Next steps (offline machine):
   ./keygen.sh "$FILE"
 Then validate the output on a second machine or on your Coldcard.

@@ -21,8 +21,19 @@
 # The rolls file may contain whitespace (spaces, newlines, CR); it is
 # stripped before processing. Any other character aborts with an error.
 #
+# After the words are printed the script REQUIRES a BIP-39 passphrase
+# (typed twice, hidden, never stored) and derives the wallet seed per the
+# spec:  seed = PBKDF2-HMAC-SHA512(words, "mnemonic" + passphrase, 2048
+# rounds, 64 bytes). The passphrase changes the seed, never the words, so
+# the words still match a Coldcard doing the same dice rolls; the same
+# passphrase is then applied on the device (or in Sparrow) and the wallet
+# fingerprint (XFP) provides the end-to-end cross-check.
+#
 # Requirements: bash, one SHA-256 tool (sha256sum | shasum | openssl),
-# standard coreutils (tr, sed, awk, grep, wc). No Python. No network.
+# standard coreutils (tr, sed, awk, grep, wc), and either perl (core
+# modules only: Digest::SHA, Unicode::Normalize, Encode — the fast path)
+# or openssl (fallback PBKDF2 loop; ASCII passphrases only).
+# No Python. No network.
 #
 # This file can also be *sourced* by the test suite to exercise
 # entropy_hex_to_mnemonic() directly against the official BIP39 vectors.
@@ -38,7 +49,36 @@ readonly SAMPLE_HASH="e56403e8522ddeae1b44a1e8148b1ba4d3b4c626ccf20980056eedcc7e
 readonly KAT_ASCII="8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92"
 readonly KAT_BYTES="66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925"
 
+# Official BIP-39 seed-derivation vector (trezor/python-mnemonic
+# vectors.json): 32 x 0x00 entropy -> "abandon"*23 + "art", passphrase
+# "TREZOR" -> this 64-byte seed. Used as the perl-path startup self-test.
+readonly KAT_VEC_MNEMONIC="abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+readonly KAT_VEC_PASSPHRASE="TREZOR"
+readonly KAT_PBKDF2="bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd3097170af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8"
+
+# Published HMAC-SHA512 test value (key="key", msg="The quick brown fox
+# jumps over the lazy dog"). Used as the openssl-fallback startup self-test.
+readonly KAT_HMAC="b42af09057bac1e2d41708e48a902e09b5ff7f12ab428a4fe86653c73dd248fb82f948a549f7b791a5b41915ee4d1ec3935357e4e2317250d0372afa2ebeeb3a"
+
+# Whole BIP-39 seed derivation in ONE perl process, core modules only:
+# password = NFKD(mnemonic), salt = "mnemonic" + NFKD(passphrase),
+# 2048 rounds of HMAC-SHA512, 64-byte output. Inputs arrive
+# length-prefixed on stdin ("<mlen> <plen>\n<raw mnemonic><raw passphrase>")
+# so spaces, UTF-8, and trailing whitespace all survive intact.
+readonly PBKDF2_PERL='use Digest::SHA qw(hmac_sha512);
+use Unicode::Normalize qw(NFKD);
+use Encode qw(decode encode);
+binmode STDIN;
+my $h = <STDIN>; chomp $h; my ($ml, $pl) = split / /, $h;
+read STDIN, my $mn, $ml; read STDIN, my $pp, $pl;
+my $P = encode("UTF-8", NFKD(decode("UTF-8", $mn)));
+my $S = "mnemonic" . encode("UTF-8", NFKD(decode("UTF-8", $pp)));
+my $U = hmac_sha512($S . pack("N", 1), $P); my $T = $U;
+for (2..2048) { $U = hmac_sha512($U, $P); $T ^= $U; }
+print unpack("H*", $T);'
+
 SHA256_TOOL=""
+PBKDF2_BACKEND=""
 declare -a WL=()
 
 script_dir() {
@@ -68,15 +108,20 @@ sha256_hex() {
   $SHA256_TOOL | grep -oE '[0-9a-f]{64}' | head -n 1
 }
 
-# $1 = hex string -> sha256 of the BYTES it encodes.
-sha256_hex_bytes() {
+# $1 = hex string -> the bytes it encodes, on stdout.
+hex_to_bytes() {
   local hex=$1
   if command -v xxd >/dev/null 2>&1; then
-    printf '%s' "$hex" | xxd -r -p | sha256_hex
+    printf '%s' "$hex" | xxd -r -p
   else
     # Fallback without xxd: expand to \xHH escapes and emit bytes.
-    printf '%b' "$(printf '%s' "$hex" | sed 's/../\\x&/g')" | sha256_hex
+    printf '%b' "$(printf '%s' "$hex" | sed 's/../\\x&/g')"
   fi
+}
+
+# $1 = hex string -> sha256 of the BYTES it encodes.
+sha256_hex_bytes() {
+  hex_to_bytes "$1" | sha256_hex
 }
 
 # Fail loudly before touching key material if the backend misbehaves.
@@ -94,6 +139,130 @@ selftest_sha256() {
     echo "       expected $KAT_BYTES, got $got" >&2
     exit 1
   fi
+}
+
+# $1, $2 = equal-length hex strings -> bytewise XOR as hex.
+# Chunked at 8 hex digits (32 bits) so bash's signed arithmetic is safe.
+xor_hex() {
+  local a=$1 b=$2 out="" i
+  for (( i=0; i<${#a}; i+=8 )); do
+    out+=$(printf '%08x' $(( 16#${a:i:8} ^ 16#${b:i:8} )))
+  done
+  printf '%s' "$out"
+}
+
+# Pick a PBKDF2 backend: perl (one process, full Unicode/NFKD) preferred;
+# openssl (2048 subprocess rounds, ASCII-only) as the fallback.
+detect_pbkdf2() {
+  if command -v perl >/dev/null 2>&1 \
+     && perl -MDigest::SHA=hmac_sha512 -MUnicode::Normalize=NFKD -MEncode -e '1' >/dev/null 2>&1; then
+    PBKDF2_BACKEND="perl"
+  elif command -v openssl >/dev/null 2>&1; then
+    PBKDF2_BACKEND="openssl"
+    echo "NOTE: perl not found — using the openssl PBKDF2 fallback" >&2
+    echo "      (slow: ~2048 HMAC rounds; passphrases limited to ASCII)." >&2
+  else
+    echo "ERROR: no PBKDF2 backend. Need perl (core modules" >&2
+    echo "       Digest::SHA/Unicode::Normalize/Encode) or openssl." >&2
+    exit 1
+  fi
+}
+
+# Fail loudly before touching key material if the backend misbehaves.
+selftest_pbkdf2() {
+  local got
+  case $PBKDF2_BACKEND in
+    perl)
+      got=$(bip39_seed "$KAT_VEC_MNEMONIC" "$KAT_VEC_PASSPHRASE")
+      if [[ $got != "$KAT_PBKDF2" ]]; then
+        echo "FATAL: PBKDF2 backend failed self-test (official BIP-39 vector)." >&2
+        echo "       expected $KAT_PBKDF2, got $got" >&2
+        exit 1
+      fi
+      ;;
+    openssl)
+      got=$(printf '%s' 'The quick brown fox jumps over the lazy dog' \
+            | openssl dgst -sha512 -hmac key | grep -oE '[0-9a-f]{128}')
+      if [[ $got != "$KAT_HMAC" ]]; then
+        echo "FATAL: HMAC-SHA512 backend failed self-test." >&2
+        echo "       expected $KAT_HMAC, got $got" >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+# $1 = mnemonic (words joined by single spaces), $2 = passphrase.
+# Prints the 64-byte BIP-39 seed as 128 hex chars (NFKD per spec).
+bip39_seed() {
+  local mnemonic=$1 passphrase=$2
+  case $PBKDF2_BACKEND in
+    perl)
+      local mlen plen
+      mlen=$(printf '%s' "$mnemonic" | wc -c | tr -d ' ')
+      plen=$(printf '%s' "$passphrase" | wc -c | tr -d ' ')
+      { printf '%s %s\n' "$mlen" "$plen"; printf '%s%s' "$mnemonic" "$passphrase"; } \
+        | perl -e "$PBKDF2_PERL"
+      ;;
+    openssl)
+      # No perl: restrict to ASCII (NFKD is the identity there) and compose
+      # PBKDF2 from openssl HMAC-SHA512 calls. The mnemonic appears as the
+      # -hmac argument of short-lived processes; acceptable only on the
+      # offline, single-user machine this toolkit is designed for.
+      if printf '%s' "$passphrase" | LC_ALL=C grep -q '[^ -~]'; then
+        echo "ERROR: non-ASCII passphrases need perl (NFKD is required by BIP-39)." >&2
+        return 1
+      fi
+      local P=$mnemonic S="mnemonic$passphrase" U T i
+      U=$( { printf '%s' "$S"; printf '\x00\x00\x00\x01'; } \
+           | openssl dgst -sha512 -hmac "$P" | grep -oE '[0-9a-f]{128}' )
+      T=$U
+      for (( i=2; i<=2048; i++ )); do
+        U=$( hex_to_bytes "$U" | openssl dgst -sha512 -hmac "$P" | grep -oE '[0-9a-f]{128}' )
+        T=$(xor_hex "$T" "$U")
+      done
+      printf '%s' "$T"
+      ;;
+    *)
+      echo "ERROR: no PBKDF2 backend selected (run detect_pbkdf2 first)." >&2
+      return 1
+      ;;
+  esac
+}
+
+# Reads a BIP-39 passphrase from stdin (hidden on a terminal): required,
+# non-empty, typed twice and matching; up to 3 attempts. Nothing but the
+# passphrase goes to stdout; all prompts/warnings go to stderr.
+prompt_passphrase() {
+  local attempt p1 p2
+  for attempt in 1 2 3; do
+    if ! IFS= read -r -s -p "BIP-39 passphrase (required, hidden): " p1; then
+      echo "ERROR: could not read a passphrase — one is required." >&2
+      return 2
+    fi
+    echo >&2
+    if [[ -z $p1 ]]; then
+      echo "A passphrase is required (an empty one is no second secret). Try again." >&2
+      continue
+    fi
+    if ! IFS= read -r -s -p "Confirm passphrase: " p2; then
+      echo "ERROR: could not read the confirmation." >&2
+      return 2
+    fi
+    echo >&2
+    if [[ $p1 == "$p2" ]]; then
+      if (( ${#p1} < 8 )); then
+        echo "WARNING: passphrase is only ${#p1} characters. A short passphrase is" >&2
+        echo "         brute-forceable if the words ever leak; prefer 4+ random" >&2
+        echo "         words or 16+ characters." >&2
+      fi
+      printf '%s' "$p1"
+      return 0
+    fi
+    echo "Passphrases did not match (attempt $attempt of 3)." >&2
+  done
+  echo "ERROR: passphrase confirmation failed 3 times." >&2
+  return 2
 }
 
 # hex string -> binary string ("6f" -> "01101111")
@@ -149,6 +318,10 @@ Usage: ./keygen.sh [--12|--24] <rolls-file>
 
 Prints the SHA256 seed value and the BIP39 words, using the same algorithm
 as the Coldcard dice-roll feature: same rolls -> same hash -> same words.
+Then REQUIRES a BIP-39 passphrase (hidden, double-entry) and prints the
+derived 512-bit wallet seed: PBKDF2-HMAC-SHA512(words, "mnemonic" +
+passphrase, 2048 rounds). The passphrase changes the seed, never the
+words. Back up the words and the passphrase separately.
 EOF
 }
 
@@ -178,6 +351,8 @@ main() {
 
   detect_sha256
   selftest_sha256
+  detect_pbkdf2
+  selftest_pbkdf2
   load_wordlist
 
   # Normalize: strip all whitespace; anything left must be digits 1-6.
@@ -241,27 +416,50 @@ EOF
     }
   }'
 
+  local mnemonic
+  mnemonic=$(entropy_hex_to_mnemonic "$entropy" | tr '\n' ' ' | sed 's/ $//')
+
   local i=1 w
-  while IFS= read -r w; do
+  for w in $mnemonic; do
     printf '%4d: %s\n' "$i" "$w"
     i=$((i+1))
-  done < <(entropy_hex_to_mnemonic "$entropy")
+  done
 
-  printf '\nSeed words (single line):\n'
-  entropy_hex_to_mnemonic "$entropy" | tr '\n' ' ' | sed 's/ $//'
-  printf '\n'
+  printf '\nSeed words (single line):\n%s\n\n' "$mnemonic"
+
+  # BIP-39 passphrase stage (required). The words above do NOT depend on
+  # it; the derived seed does. Same rolls + same passphrase anywhere must
+  # give the same seed and wallet.
+  local passphrase seed
+  passphrase=$(prompt_passphrase)
+  if [[ $PBKDF2_BACKEND == "openssl" ]]; then
+    echo "Deriving seed via the openssl fallback (~2048 rounds; please wait)..." >&2
+  fi
+  seed=$(bip39_seed "$mnemonic" "$passphrase")
+  unset passphrase
+
+  printf 'BIP39 seed (with your passphrase; PBKDF2-HMAC-SHA512, 2048 rounds):\n%s\n' "$seed"
+  unset seed
 
   cat <<EOF
 ----------------------------------------------------------------
-Rolls processed: $n (~$bits bits of entropy) -> $nwords words
+Rolls processed: $n (~$bits bits of entropy) -> $nwords words + passphrase
+
+You now hold TWO secrets. Back them up on separate papers, in separate
+places; either alone cannot reach the funds:
+  - the $nwords words (identical with or without a passphrase)
+  - the BIP39 passphrase you just entered (it IS part of the key)
 
 Next steps:
-  1. Write the $nwords words on paper, numbered, in order. Keep them offline.
-  2. VALIDATE on a second offline machine: run this script there and
-     confirm the hash and all $nwords words match exactly.
-  3. Coldcard owners: enter the same rolls on the device
-     (New Seed Words -> Advanced -> $nwords Word Dice Roll). The hash shown
-     during entry and the final words MUST match what you see here.
+  1. VALIDATE on a second offline machine: run this script there with the
+     same rolls and passphrase; hash, all $nwords words, and the seed MUST
+     match exactly.
+  2. Coldcard owners: enter the same rolls on the device (New Seed Words ->
+     Advanced -> $nwords Word Dice Roll); hash and words MUST match. Then
+     apply the same passphrase (Passphrase menu -> Edit Phrase -> Apply)
+     and note the wallet fingerprint (XFP) the device shows.
+  3. Sparrow on this offline device can cross-check: import the words with
+     the passphrase; its master fingerprint MUST equal the Coldcard's XFP.
   4. Full walkthrough and migration guide: README.md (steps 5-7).
 EOF
 }

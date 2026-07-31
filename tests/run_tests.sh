@@ -6,8 +6,10 @@
 #   - Coinkite's published dice vector (coldcard.com/docs/verifying-dice-roll-math)
 #     rolls "123456" -> hash 8d96...6c92 -> 24 words "mirror ... garment"
 #   - Coinkite's 12-word variant (rolls12.py): same rolls -> "... owner"
-#   - The official BIP39 test vectors (trezor/python-mnemonic vectors.json)
+#   - The official BIP39 test vectors, mnemonic AND seed-derivation halves
+#     (trezor/python-mnemonic vectors.json, passphrase "TREZOR")
 #   - SHA-256 known answers published by NIST/Coinkite
+#   - passphrase handling (required, double-entry, retries, EOF)
 #
 # Run from anywhere:  ./tests/run_tests.sh
 #
@@ -46,12 +48,12 @@ printf '123456' > "$TMP/rolls6.txt"
 
 echo "--- keygen.sh: Coinkite published vectors ---"
 
-out=$(./keygen.sh "$TMP/rolls6.txt")
+out=$(printf 'TREZOR\nTREZOR\n' | ./keygen.sh "$TMP/rolls6.txt")
 check "T1 rolls '123456' -> Coinkite 24 words" "$COLD24" "$(printf '%s' "$out" | words_of)"
 check "T2 printed hash matches Coinkite docs" "$HASH123456" \
       "$(printf '%s' "$out" | grep -oE '[0-9a-f]{64}' | head -n 1)"
 
-out12=$(./keygen.sh --12 "$TMP/rolls6.txt")
+out12=$(printf 'TREZOR\nTREZOR\n' | ./keygen.sh --12 "$TMP/rolls6.txt")
 check "T3 rolls '123456' -> Coinkite 12 words" "$COLD12" "$(printf '%s' "$out12" | words_of)"
 check "T4 12-word mode uses 16-byte hash prefix" "8d969eef6ecad3c29a3a629280e686cf" \
       "$(printf '%s' "$out12" | grep -oE '[0-9a-f]{32}' | head -n 1)"
@@ -91,7 +93,7 @@ echo "--- keygen.sh: input handling ---"
 
 printf '12 34\n56\r\n' > "$TMP/spaced.txt"
 check "T11 whitespace/newlines do not change the result" "$COLD24" \
-      "$(./keygen.sh "$TMP/spaced.txt" | words_of)"
+      "$(printf 'TREZOR\nTREZOR\n' | ./keygen.sh "$TMP/spaced.txt" | words_of)"
 
 printf '123450' > "$TMP/bad0.txt"
 ./keygen.sh "$TMP/bad0.txt" >/dev/null 2>"$TMP/err0"; rc=$?
@@ -110,7 +112,7 @@ check_rc "T15 whitespace-only file rejected with rc=2" "2" "$rc"
 echo "--- sample detection (by content hash, not filename) ---"
 
 cp sample_input_rolls.txt "$TMP/renamed_rolls.txt"
-outs=$(./keygen.sh "$TMP/renamed_rolls.txt")
+outs=$(printf 'TREZOR\nTREZOR\n' | ./keygen.sh "$TMP/renamed_rolls.txt")
 check "T16 sample content triggers big warning even when renamed" "1" \
       "$(printf '%s' "$outs" | grep -c 'PUBLIC SAMPLE INPUT')"
 check "T17 sample hash is the embedded constant" "1" \
@@ -153,7 +155,7 @@ echo "--- end-to-end (record -> keygen) ---"
 DIGITS=$(printf '654321%.0s' $(seq 16))6543   # exactly 100 valid dice digits
 if [[ ${#DIGITS} -ne 100 ]]; then t_fail "fixture sanity" "DIGITS has ${#DIGITS} chars, want 100"; fi
 { printf '%s\n' "$DIGITS"; printf 'q\n'; } | ./record_rolls.sh "$TMP/e2e.txt" > /dev/null
-oute=$(./keygen.sh "$TMP/e2e.txt")
+oute=$(printf 'TREZOR\nTREZOR\n' | ./keygen.sh "$TMP/e2e.txt")
 check "T27 end-to-end hash matches independently computed sha256" \
       "$(printf '%s' "$DIGITS" | sha256_hex)" \
       "$(printf '%s' "$oute" | grep -oE '[0-9a-f]{64}' | head -n 1)"
@@ -166,6 +168,41 @@ echo "--- precheck.sh ---"
 
 ./precheck.sh > "$TMP/pre.out" 2>&1; rc=$?
 check_rc "T30 precheck passes on this machine" "0" "$rc"
+
+echo "--- passphrase: official BIP39 seed-derivation vectors ---"
+# (sourced functions persist from the T6 block; vectors.json, passphrase
+# "TREZOR". perl path runs these instantly; the openssl fallback takes a
+# while because it spawns ~2048 HMAC processes per derivation.)
+detect_pbkdf2 2>/dev/null
+check "T31 seed vector: 24-word zero entropy + TREZOR" "$KAT_PBKDF2" \
+      "$(bip39_seed "$KAT_VEC_MNEMONIC" "$KAT_VEC_PASSPHRASE")"
+check "T32 seed vector: 12-word zero entropy + TREZOR" \
+      "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04" \
+      "$(bip39_seed 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about' TREZOR)"
+check "T33 seed vector: 24-word 0xff entropy + TREZOR" \
+      "dd48c104698c30cfe2b6142103248622fb7bb0ff692eebb00089b32d22484e1613912f0a5b694407be899ffd31ed3992c456cdf60f5d4564b8ba3f05a69890ad" \
+      "$(bip39_seed 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote' TREZOR)"
+
+echo "--- passphrase: end-to-end and input handling ---"
+# Cross-pinned constant: 'mirror ... garment' + TREZOR, independently
+# derived with OpenSSL 3.x `openssl kdf ... PBKDF2` during development.
+T34_SEED="0a2337fc61d56d81ea9329e3a8b572ec48741894e746551006a4a9e33cf0499e7dc34b7103dff5a6447cd6de4776da5f0803f83ab7d72b420385639a569cc9e0"
+check "T34 e2e: rolls 123456 + TREZOR -> pinned seed" "$T34_SEED" \
+      "$(printf '%s' "$out" | grep -oE '[0-9a-f]{128}' | head -n 1)"
+
+printf 'one\ntwo\nthree\nfour\nfive\nsix\n' | ./keygen.sh "$TMP/rolls6.txt" >/dev/null 2>&1; rc=$?
+check_rc "T35 three mismatched confirmations abort with rc=2" "2" "$rc"
+
+outr=$(printf 'abc\nabd\nTREZOR\nTREZOR\n' | ./keygen.sh "$TMP/rolls6.txt"); rc=$?
+check_rc "T36 match on second attempt succeeds" "0" "$rc"
+check "T37 retry settles on the matching pair (same seed as T34)" "$T34_SEED" \
+      "$(printf '%s' "$outr" | grep -oE '[0-9a-f]{128}' | head -n 1)"
+
+printf '\n\n\n\n\n\n' | ./keygen.sh "$TMP/rolls6.txt" >/dev/null 2>&1; rc=$?
+check_rc "T38 empty passphrase is rejected with rc=2" "2" "$rc"
+
+./keygen.sh "$TMP/rolls6.txt" </dev/null >/dev/null 2>&1; rc=$?
+check_rc "T39 EOF instead of passphrase aborts with rc=2" "2" "$rc"
 
 echo
 echo "================================"

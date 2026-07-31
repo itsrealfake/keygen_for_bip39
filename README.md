@@ -1,12 +1,14 @@
 # Dice Keygen — a new Bitcoin seed from real dice, no trust required
 
 A small, auditable toolkit that turns **physical dice rolls** into a standard
-**BIP39 seed phrase** (24 or 12 words), using the exact algorithm the Coldcard
+**BIP39 seed phrase** (24 or 12 words) **and the final wallet seed under a
+required BIP-39 passphrase**, using the exact algorithm the Coldcard
 hardware wallet uses for its own dice feature:
 
 ```
 seed value = SHA256(your dice rolls as a plain string of digits 1–6)
 words      = BIP39 encoding of that hash
+seed       = PBKDF2-HMAC-SHA512(words, "mnemonic" + your passphrase, 2048 rounds)
 ```
 
 Because the algorithm is identical, **your Coldcard becomes an independent
@@ -53,6 +55,13 @@ it is secret material outside the weak RNG path — but migrating is cleaner.)
    command arguments. (The Coinkite docs' `history -c` advice applies to
    workflows where secrets are typed on the command line; this toolkit avoids
    that pattern.)
+6. **The passphrase is a required second secret.** keygen.sh asks for a
+   BIP-39 passphrase on every run — typed twice, hidden, never stored.
+   Make it long and random (4+ random words or 16+ characters), write it
+   on a **separate** paper kept in a **separate** place, and never store it
+   with the words. It cannot be recovered or changed later; losing it loses
+   the funds — that is exactly BIP-39's design. The words alone, with no
+   passphrase, open a *different, empty* wallet.
 
 ## What you need
 
@@ -102,7 +111,9 @@ e56403e8522ddeae1b44a1e8148b1ba4d3b4c626ccf20980056eedcc7e0c0f35
 ```
 
 If your output shows the same hash and the same 24 words (`tornado` …
-`random`), your machine runs the toolkit correctly. These words are
+`random`), your machine runs the toolkit correctly. After the words, the
+script asks for a passphrase — type anything twice, it is practice too —
+and prints the derived seed. These words are
 **practice only — everyone on the internet can regenerate them.**
 
 ## Step 4 — roll real dice and record them (offline)
@@ -146,6 +157,16 @@ Output: the SHA256 hash of your rolls (the "seed value"), then your numbered
 BIP39 words, then a single-line copy. Write the words on paper, numbered,
 in order. Twice. Store the papers in two separate safe places.
 
+The script then asks for your **BIP-39 passphrase** (hidden, typed twice,
+never stored) and derives the 512-bit wallet seed:
+`PBKDF2-HMAC-SHA512(words, "mnemonic" + passphrase, 2048 rounds)`. The
+passphrase never changes the words — they still match what a Coldcard
+computes from the same rolls — but it **is** part of the key: the wallet is
+words+passphrase. Write the passphrase on its own paper, stored apart from
+the words. A typo silently yields a valid but *different* wallet, which is
+what the double-entry here and the fingerprint check in step 6E guard
+against.
+
 For a 12-word seed instead (Coldcard supports both): `./keygen.sh --12 dice_results.txt`
 
 ## Step 6 — validate the result (do at least two of these)
@@ -178,13 +199,23 @@ Tails stick you can also run `echo <your-rolls> | python3 rolls.py`
 (download `rolls.py` from the Coinkite docs page) and compare. That is the
 reference implementation this toolkit was tested against.
 
-> **Foundation Passport owners:** Passport has no on-device dice derivation
+> Foundation Passport owners:** Passport has no on-device dice derivation
 > in its open-source firmware (checked July 2026, both v1 and v2 repos) —
 > "dice roll support" there means *importing* words you generated elsewhere.
 > A Passport is still a useful second-device check at the **word level**:
 > import the 24 words and confirm it loads the same wallet (compare the
 > first receive address with the Coldcard's). It cannot check the
 > dice→hash step for you; use A or B above for that.
+
+**E. Passphrase-level check: Coldcard ↔ Sparrow on this device.** With the
+dice-entered seed active on the Coldcard, open *Passphrase → Edit Phrase*,
+enter exactly the passphrase you gave keygen.sh, and choose *Apply* — the
+device shows the resulting wallet's fingerprint (**XFP**). In Sparrow **on
+the same offline device**, create a wallet from the words with the
+passphrase option enabled; the master fingerprint Sparrow shows MUST equal
+the Coldcard's XFP. That confirms the passphrase math end-to-end with two
+independent implementations (this toolkit's derivation is itself pinned
+against the official BIP-39 vectors).
 
 If any two methods disagree: stop, do not migrate, and find the typo in your
 rolls file first — one wrong digit changes everything.
@@ -193,9 +224,10 @@ rolls file first — one wrong digit changes everything.
 
 1. Load the **new** dice-derived seed on your signing device (directly via
    the dice flow in 6C, or *Import Existing → 24 Words* using your paper copy).
-2. Consider adding a **strong BIP39 passphrase** to the new wallet. (For the
-   old seed, a passphrase was the one thing standing between you and the
-   weak RNG — on the new seed it is optional defense-in-depth.)
+2. Apply the **same BIP39 passphrase** you gave keygen.sh (Coldcard:
+   *Passphrase* menu; Sparrow on the offline device: words + passphrase in
+   the import dialog). The wallet only exists as words+passphrase together
+   — you need both to restore it.
 3. Get a **receive address** for the new wallet and write it down.
 4. From the old wallet, send a **small test amount** to that address.
    Confirm it arrives and that you can see it in the new wallet.
@@ -222,12 +254,26 @@ rolls file first — one wrong digit changes everything.
   toolkit does the minimum math necessary (hash → words) so there is less
   code to audit and trust. Your hardware wallet or wallet software derives
   everything else from the words.
+- **Why does keygen.sh require a passphrase?** Because the words alone are
+  a single secret, and the point of this migration is defense-in-depth. An
+  empty BIP-39 passphrase is cryptographically no passphrase at all, so the
+  script insists. (The words are still standard BIP-39 and import anywhere
+  — the no-passphrase wallet is simply a *different*, empty one.)
+- **A typo in the passphrase?** BIP-39 never reports one: every passphrase
+  yields a valid, but different, wallet. The script's double-entry plus the
+  XFP cross-check in step 6E are the guardrails. Restoring later and seeing
+  an empty wallet? A mistyped passphrase is the first suspect.
+- **Forgot the passphrase?** Then the funds are unreachable — by design;
+  there is no recovery and nothing to reset. That is why the passphrase
+  lives on its own paper, stored separately from the words.
 - **macOS notes** — the scripts use only tools that ship with macOS
-  (`shasum` or `openssl` provide the hashing). Run `precheck.sh` first; it
-  verifies the real behaviour rather than assuming.
+  (`shasum` or `openssl` provide the hashing; perl provides the fast
+  passphrase path). Run `precheck.sh` first; it verifies the real
+  behaviour rather than assuming.
 - **Verify the toolkit itself** — run the test suite: `./tests/run_tests.sh`
-  (30 checks: Coinkite's published dice vectors, the official BIP39 vectors,
-  input handling, sample detection, recorder behaviour, end-to-end).
+  (39 checks: Coinkite's published dice vectors, the official BIP39
+  mnemonic and seed-derivation vectors, input handling, passphrase
+  handling, sample detection, recorder behaviour, end-to-end).
 
 ## How the math works (60 seconds)
 
@@ -241,12 +287,25 @@ first 16 bytes of the same hash and a 4-bit checksum. Identical to Coinkite's
 `rolls.py`/`rolls12.py` and to the Coldcard's on-device dice flow, which is
 why they cross-validate.
 
+The passphrase stage is BIP-39's second half: `seed =
+PBKDF2-HMAC-SHA512(password = words as UTF-8/NFKD, salt = "mnemonic" +
+passphrase as UTF-8/NFKD, iterations = 2048)`, 64 bytes. keygen.sh derives
+it in a single perl process (core modules only: Digest::SHA,
+Unicode::Normalize, Encode) or, without perl, in a slower pure-bash/openssl
+fallback restricted to ASCII passphrases. The backend self-tests against an
+official BIP-39 vector on every run, and the test suite additionally pins a
+value cross-computed with OpenSSL's own PBKDF2. A Coldcard applies the same
+passphrase to the same words on-device — which is why its XFP fingerprint
+is the end-to-end cross-check anchor.
+
 ## Sources & credits
 
 - Coinkite, *Verifying Dice Roll Math*: https://coldcard.com/docs/verifying-dice-roll-math
   (algorithm, thresholds, and the published `123456` test vector used in our tests)
 - Arman the Parman, *DIY Bitcoin Private Key Project*: https://armantheparman.com/dicev2/
 - BIP39 wordlist and vectors: https://github.com/bitcoin/bips (bip-0039)
+- Coinkite, *BIP-39 Passphrase*: https://coldcard.com/docs/passphrase/
+  (on-device passphrase flow; the XFP fingerprint used as cross-check in step 6E)
 - Coinkite advisory (2026-07-30): https://blog.coinkite.com/coldcard-mk3-seed-generation-warning/
 - Vulnerability analysis: `../RNG_VULN_ANALYSIS.final.md`
 

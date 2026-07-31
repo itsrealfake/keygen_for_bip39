@@ -102,6 +102,19 @@ for s in keygen.sh record_rolls.sh; do
 done
 echo
 
+echo "6. Passphrase derivation (PBKDF2 backend)"
+if command -v perl >/dev/null 2>&1 \
+   && perl -MDigest::SHA=hmac_sha512 -MUnicode::Normalize=NFKD -MEncode -e '1' >/dev/null 2>&1; then
+  pass "perl with its core crypto modules (Digest::SHA, Unicode::Normalize, Encode)"
+elif command -v openssl >/dev/null 2>&1; then
+  pass "openssl found — PBKDF2 fallback path (slow; passphrases limited to ASCII)"
+  hint "install perl for the fast path and full-Unicode passphrases"
+else
+  bad "no PBKDF2 backend: keygen.sh needs perl (core modules) or openssl"
+  hint "macOS: perl and openssl are preinstalled — Debian/Ubuntu: sudo apt install perl"
+fi
+echo
+
 if (( missing == 0 )); then
   echo "RESULT: all checks passed ($ok)."
   echo
