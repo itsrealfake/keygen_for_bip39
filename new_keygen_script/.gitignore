@@ -1,7 +1,0 @@
-# Never commit real dice rolls or anything derived from them.
-dice_results.txt
-my_rolls*.txt
-
-# OS cruft
-.DS_Store
-Thumbs.db
